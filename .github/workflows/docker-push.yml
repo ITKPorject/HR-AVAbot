@@ -58,7 +58,7 @@ jobs:
         if: steps.current-main.outputs.deploy == 'true'
         uses: actions/checkout@v4
         with:
-          repository: ITKHrportal/HR-Gitops
+          repository: ITKPorject/HR-Gitops
           ref: main
           token: ${{ secrets.GITOPS_TOKEN }}
           path: gitops
