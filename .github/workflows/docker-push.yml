@@ -1,0 +1,129 @@
+name: Build and push Docker image
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/itkhrportal-avabot:latest
+            ${{ secrets.DOCKERHUB_USERNAME }}/itkhrportal-avabot:${{ github.sha }}
+
+  update-gitops:
+    needs: docker
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: gitops-eva
+      cancel-in-progress: false
+    steps:
+      - name: Skip superseded main builds
+        id: current-main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          current_sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')
+          if [ "$current_sha" = "$SOURCE_SHA" ]; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Skipping GitOps update: this build is no longer the current main commit."
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out GitOps repository
+        if: steps.current-main.outputs.deploy == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ITKHrportal/HR-Gitops
+          ref: main
+          token: ${{ secrets.GITOPS_TOKEN }}
+          path: gitops
+
+      - name: Update EVA image in GitOps
+        if: steps.current-main.outputs.deploy == 'true'
+        working-directory: gitops
+        env:
+          IMAGE_NAME: itkhrportal-avabot
+          MANIFEST: apps/eva/kustomization.yaml
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          IMAGE_TAG: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for attempt in {1..10}; do
+            git fetch origin main
+            git switch --detach origin/main
+            base=$(git rev-parse HEAD)
+            [[ "$DOCKERHUB_USERNAME" =~ ^[a-z0-9]+([._-][a-z0-9]+)*$ ]] || {
+              echo "::error::DOCKERHUB_USERNAME must be a valid lowercase Docker Hub username."
+              exit 1
+            }
+            [[ "$IMAGE_TAG" =~ ^[0-9a-f]{40}$ ]] || {
+              echo "::error::IMAGE_TAG must be a 40-character commit SHA."
+              exit 1
+            }
+            [[ $(grep -cE "^[[:space:]]*- name: ${IMAGE_NAME}$" "$MANIFEST") -eq 1 ]] || {
+              echo "::error::Expected exactly one image named ${IMAGE_NAME} in ${MANIFEST}."
+              exit 1
+            }
+            [[ $(grep -cE '^[[:space:]]*newName:' "$MANIFEST") -eq 1 ]] || {
+              echo "::error::Expected exactly one newName field in ${MANIFEST}."
+              exit 1
+            }
+            [[ $(grep -cE '^[[:space:]]*newTag:' "$MANIFEST") -eq 1 ]] || {
+              echo "::error::Expected exactly one newTag field in ${MANIFEST}."
+              exit 1
+            }
+            tmp_file=$(mktemp "${MANIFEST}.XXXXXX")
+            sed -E \
+              -e "s|^([[:space:]]*newName:).*|\\1 docker.io/${DOCKERHUB_USERNAME}/${IMAGE_NAME}|" \
+              -e "s|^([[:space:]]*newTag:).*|\\1 ${IMAGE_TAG}|" \
+              "$MANIFEST" > "$tmp_file"
+            mv "$tmp_file" "$MANIFEST"
+            grep -qE "^[[:space:]]*newName: docker.io/${DOCKERHUB_USERNAME}/${IMAGE_NAME}$" "$MANIFEST"
+            grep -qE "^[[:space:]]*newTag: ${IMAGE_TAG}$" "$MANIFEST"
+            if git diff --quiet -- "$MANIFEST"; then
+              echo "GitOps already references this image."
+              exit 0
+            fi
+            git add -- "$MANIFEST"
+            git commit -m "Deploy ${IMAGE_NAME}:${IMAGE_TAG}"
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+            git fetch origin main
+            if [ "$(git rev-parse origin/main)" = "$base" ]; then
+              echo "::error::GitOps push failed without a concurrent update; check token permissions and branch rules."
+              exit 1
+            fi
+            echo "GitOps main changed concurrently; retrying against the latest revision."
+            sleep "$((attempt * 2))"
+          done
+          echo "::error::GitOps update failed after 10 concurrent-update retries."
+          exit 1
